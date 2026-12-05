@@ -2164,6 +2164,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
     auto * res = slot ? slot->gf_res.get() : get_gf_res_prev();
     auto * gf  = res->get_gf();
 
+    // TIMING (test build only): LLAMA_UB_TIMING=1 prints where single-token steps spend their wall time
+    static const bool ubt = [] { const char * e = getenv("LLAMA_UB_TIMING"); return e && atoi(e) != 0; }();
+    struct ubt_acc { int64_t n = 0, reused = 0, t_build = 0, t_inp = 0, t_comp = 0, t_after = 0; };
+    static ubt_acc ubt_a[4]; static int ubt_prev = -1; static int64_t ubt_last = 0; static int64_t ubt_calls = 0;
+    const int ubt_k = (ubatch.n_tokens != 1 ? 2 : 0) + (gtype == LLM_GRAPH_TYPE_DECODER_MTP ? 1 : 0); static int64_t ubt_ntok[4] = {0,0,0,0}; if (ubt) { ubt_ntok[ubt_k] += ubatch.n_tokens; }
+    const int64_t ubt_t0 = ubt ? ggml_time_us() : 0;
+    if (ubt && ubt_prev >= 0) { ubt_a[ubt_prev].t_after += ubt_t0 - ubt_last; }
+    const int ubt_reused0 = n_reused;
+
     // the new graph parameters
     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
     const auto gparams = graph_params(res, ubatch, mctx, gtype);
@@ -2213,12 +2222,26 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         //const auto t_start_us = ggml_time_us();
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
+        const int64_t ubt_t1 = ubt ? ggml_time_us() : 0;
         res->set_inputs(&ubatch);
+        if (ubt) { ubt_a[ubt_k].t_build += ubt_t1 - ubt_t0; ubt_a[ubt_k].t_inp += ggml_time_us() - ubt_t1; }
 
         //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
     }
 
+    const int64_t ubt_t2 = ubt ? ggml_time_us() : 0;
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    if (ubt) {
+        ubt_acc & A = ubt_a[ubt_k];
+        ubt_last = ggml_time_us(); A.t_comp += ubt_last - ubt_t2; A.n++; A.reused += n_reused - ubt_reused0; ubt_prev = ubt_k;
+        if (++ubt_calls % 1500 == 0) {
+            static const char * nm[4] = { "main-1tok", "mtp-1tok", "main-multi", "mtp-multi" };
+            for (int k = 0; k < 4; k++) { const ubt_acc & B = ubt_a[k]; if (B.n) {
+                fprintf(stderr, "UBT %-9s n %6lld reused %5.1f%% | build+alloc %7.1f us | set_inputs %6.1f us | compute-call %7.1f us | until-next-call %7.1f us | avg tokens %.2f\n",
+                    nm[k], (long long) B.n, 100.0*B.reused/B.n, 1.0*B.t_build/B.n, 1.0*B.t_inp/B.n, 1.0*B.t_comp/B.n, 1.0*B.t_after/B.n, 1.0*ubt_ntok[k]/B.n); } }
+            for (auto & B : ubt_a) { B = ubt_acc(); } for (auto & x : ubt_ntok) { x = 0; }
+        }
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
